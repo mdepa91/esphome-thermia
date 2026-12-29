@@ -7,6 +7,7 @@
 
 #include "thermia_bus_gate.h"
 #include "thermia_slave.h"
+#include "write_verifier.h"
 
 using namespace esphome::thermia;
 using esphome::thermia::hw::g_sim;
@@ -483,6 +484,129 @@ static void test_write_supersedes_cached_value() {
   CHECK(!b.slave.superseded(0x20), "a failed write does not supersede anything");
 }
 
+using WV = WriteVerifier;
+
+// Hand the queued write to the slave, let the pump read it, and get past the settle time.
+static void deliver(Bench &b, WV &w, uint32_t &now, uint8_t reg, uint16_t value) {
+  w.tick(b.slave, now);
+  auto bytes = b.ping_read_n(0xFE, 3, 1, 0);
+  CHECK(bytes[0] == (reg | 0x80) && (bytes[1] | bytes[2] << 8) == value, "expected r%02X=%u on the wire, got %02X %02X %02X",
+        reg, value, bytes[0], bytes[1], bytes[2]);
+  CHECK(w.tick(b.slave, now).result == WV::Result::NONE, "delivery alone is not a confirmation");
+  now += WV::SETTLE_MS;
+  w.tick(b.slave, now);
+}
+
+static void test_verify_retry_then_confirm() {
+  printf("a write the pump ignores is repeated and then confirmed\n");
+  Bench b({0x32});
+  WV w;
+  uint32_t now = 0xFFFFF000;  // millis() wraps during the test
+  b.send_data(0x32, 10, 1, 0);
+  CHECK(w.write(b.slave, 0x32, 15), "accepted");
+  CHECK(!w.write(b.slave, 0x80, 1), "register >= 0x80 is rejected");
+  CHECK(w.busy(0x32) && !w.busy(0x33), "only r32 is busy");
+  deliver(b, w, now, 0x32, 15);
+  CHECK(w.tick(b.slave, now).result == WV::Result::NONE, "no verdict without a new reading");
+  b.send_data(0x32, 10, 1, 0);
+  auto e = w.tick(b.slave, now);
+  CHECK(e.result == WV::Result::RETRYING && e.actual == 10 && e.retries == 1, "retry announced");
+  CHECK(w.busy(0x32), "old reading must not be published while retrying");
+  deliver(b, w, now, 0x32, 15);
+  b.send_data(0x32, 15, 1, 0);
+  e = w.tick(b.slave, now);
+  CHECK(e.result == WV::Result::CONFIRMED && e.wanted == 15 && e.retries == 1, "confirmed after one retry");
+  CHECK(!w.busy(0x32), "done");
+  w.tick(b.slave, now);
+  CHECK(!b.slave.write_pending() && b.slave.writes_delivered() == 2, "nothing more is written");
+}
+
+static void test_verify_rejected() {
+  printf("a write the pump never applies is given up after MAX_RETRIES\n");
+  Bench b({0x01});
+  WV w;
+  uint32_t now = 0;
+  b.send_data(0x01, 20, 1, 0);
+  w.write(b.slave, 0x01, 25);
+  for (int i = 0; i <= WV::MAX_RETRIES; i++) {
+    deliver(b, w, now, 0x01, 25);
+    b.send_data(0x01, 20, 1, 0);
+    const auto want = i < WV::MAX_RETRIES ? WV::Result::RETRYING : WV::Result::REJECTED;
+    CHECK(w.tick(b.slave, now).result == want, "verdict after attempt %d", i);
+  }
+  w.tick(b.slave, now);
+  CHECK(!w.busy(0x01) && !b.slave.write_pending(), "gave up");
+  CHECK(b.slave.writes_delivered() == 1u + WV::MAX_RETRIES, "bounded number of writes");
+}
+
+static void test_verify_early_reading_and_third_value() {
+  printf("a reading right after the write is not trusted, a third value is not overwritten\n");
+  Bench b({0x36});
+  WV w;
+  uint32_t now = 0;
+  b.send_data(0x36, 40, 1, 0);
+  w.write(b.slave, 0x36, 60);
+  w.tick(b.slave, now);
+  b.ping_read_n(0xFE, 3, 1, 0);
+  w.tick(b.slave, now);
+  b.send_data(0x36, 40, 1, 0);  // answer to a request made before the write
+  CHECK(w.tick(b.slave, now + 100).result == WV::Result::NONE, "early reading ignored");
+  now += WV::SETTLE_MS;
+  CHECK(w.tick(b.slave, now).result == WV::Result::NONE, "still ignored once settled");
+  b.send_data(0x36, 50, 1, 0);
+  const auto e = w.tick(b.slave, now);
+  CHECK(e.result == WV::Result::CHANGED && e.actual == 50, "clamped value reported");
+  w.tick(b.slave, now);
+  CHECK(!w.busy(0x36) && !b.slave.write_pending(), "and not retried");
+}
+
+static void test_verify_queue_and_replace() {
+  printf("writes to several registers are all sent, a newer value replaces the one in progress\n");
+  Bench b({0x32, 0x34});
+  WV w;
+  uint32_t now = 0;
+  b.send_data(0x32, 10, 1, 0);
+  w.write(b.slave, 0x32, 15);
+  w.write(b.slave, 0x34, 30);
+  deliver(b, w, now, 0x32, 15);  // its last tick also hands over r34
+  w.write(b.slave, 0x32, 20);
+  auto bytes = b.ping_read_n(0xFE, 3, 1, 0);
+  CHECK(bytes[0] == (0x34 | 0x80) && bytes[1] == 30, "r34 was not lost");
+  deliver(b, w, now, 0x32, 20);
+  b.send_data(0x32, 15, 1, 0);
+  CHECK(w.tick(b.slave, now).result == WV::Result::RETRYING, "the replaced value counts as the old one");
+}
+
+static void test_verify_commands_failures_timeout() {
+  printf("commands are never repeated; undelivered and unverifiable writes end\n");
+  for (uint8_t reg : {0x59, 0x5A}) {
+    Bench b({reg});
+    WV w;
+    b.send_data(reg, 0, 1, 0);
+    w.write(b.slave, reg, 1);
+    w.tick(b.slave, 0);
+    b.ping_read_n(0xFE, 3, 1, 0);
+    w.tick(b.slave, 0);
+    CHECK(!w.busy(reg), "sent once and forgotten");
+    b.send_data(reg, 0, 1, 0);
+    for (uint32_t t = 0; t < 60000; t += 1000)
+      w.tick(b.slave, t);
+    CHECK(!b.slave.write_pending() && b.slave.writes_delivered() == 1, "never repeated");
+  }
+  Bench b({0x32});
+  WV w;
+  uint32_t now = 0;
+  w.write(b.slave, 0x32, 15);
+  w.tick(b.slave, now);
+  for (int i = 0; i < ThermiaSlave::WRITE_MAX_TRIES; i++)
+    b.ping_read_n(0xFE, 1, 1, 0);
+  CHECK(w.tick(b.slave, now).result == WV::Result::UNDELIVERED && !w.busy(0x32), "bus failure reported");
+  w.write(b.slave, 0x32, 15);
+  deliver(b, w, now, 0x32, 15);
+  CHECK(w.tick(b.slave, WV::VERIFY_TIMEOUT_MS - 1).result == WV::Result::NONE, "still waiting");
+  CHECK(w.tick(b.slave, WV::VERIFY_TIMEOUT_MS).result == WV::Result::TIMEOUT && !w.busy(0x32), "timeout");
+}
+
 static void test_bus_gate() {
   printf("bus gate: waits for a grace period after the network connects, drops out instantly on disconnect\n");
   using esphome::thermia::BusGate;
@@ -569,6 +693,11 @@ int main() {
   test_write_takes_priority_over_polling();
   test_write_retries_then_fails();
   test_write_supersedes_cached_value();
+  test_verify_retry_then_confirm();
+  test_verify_rejected();
+  test_verify_early_reading_and_third_value();
+  test_verify_queue_and_replace();
+  test_verify_commands_failures_timeout();
   test_bus_gate();
   test_guard();
   printf("\n%d checks, %d failed\n", g_checks, g_failed);

@@ -17,9 +17,8 @@ namespace thermia {
 
 static const char *const TAG = "thermia";
 
-// This only queues the write for the next time the pump reads from us (see ThermiaSlave::queue_write) - it is not
-// a confirmation the pump applied it. We publish_state() right away for a responsive UI, but the state gets
-// corrected on the next real reading of the register if the pump disagrees (rejects, clamps, or ignores it).
+// This only queues the write (see WriteVerifier) - it is not a confirmation the pump applied it. We publish_state() right away for a responsive UI, but the state gets
+// corrected once the write has been verified if the pump disagrees (rejects, clamps, or keeps ignoring it).
 void ThermiaNumber::control(float value) {
   this->publish_state(value);
   if (this->parent_ == nullptr)
@@ -114,6 +113,8 @@ void ThermiaComponent::loop() {
     }
   }
 
+  this->process_writes_(now);
+
   if (now - this->last_log_drain_ms_ >= LOG_DRAIN_INTERVAL_MS) {
     this->last_log_drain_ms_ = now;
     this->drain_frame_log_();
@@ -127,6 +128,36 @@ void ThermiaComponent::loop() {
     this->last_scan_ms_ = now;
     this->refresh_timestamps_(now);
     this->update_link_(now);
+  }
+}
+
+void ThermiaComponent::process_writes_(uint32_t now) {
+  const WriteVerifier::Event e = this->writes_.tick(this->slave_, now);
+  // Logged as signed: every named setting is, and raw values above 32767 are not expected in writable registers.
+  const int wanted = (int16_t) e.wanted, actual = (int16_t) e.actual;
+  switch (e.result) {
+    case WriteVerifier::Result::NONE:
+      break;
+    case WriteVerifier::Result::CONFIRMED:
+      ESP_LOGI(TAG, "r%02X: the pump applied %d (retries: %u)", e.reg, wanted, e.retries);
+      break;
+    case WriteVerifier::Result::RETRYING:
+      ESP_LOGW(TAG, "r%02X: the pump ignored %d, still %d - writing again (%u/%u)", e.reg, wanted, actual, e.retries,
+               WriteVerifier::MAX_RETRIES);
+      break;
+    case WriteVerifier::Result::REJECTED:
+      ESP_LOGW(TAG, "r%02X: the pump rejected %d, still %d after %u retries", e.reg, wanted, actual, e.retries);
+      break;
+    case WriteVerifier::Result::CHANGED:
+      ESP_LOGW(TAG, "r%02X: wrote %d but the pump reports %d (clamped, or changed on the pump) - not retrying", e.reg,
+               wanted, actual);
+      break;
+    case WriteVerifier::Result::UNDELIVERED:
+      ESP_LOGW(TAG, "r%02X: could not deliver %d to the pump (bus errors)", e.reg, wanted);
+      break;
+    case WriteVerifier::Result::TIMEOUT:
+      ESP_LOGW(TAG, "r%02X: wrote %d, but the pump has not reported this register since - not verified", e.reg, wanted);
+      break;
   }
 }
 
@@ -275,10 +306,11 @@ void ThermiaComponent::update() {
 
   // Numbers/selects: correct the optimistic state set by control() with what the pump actually reports. This is
   // the only way the user finds out a write was ignored or clamped - the bus protocol gives no other confirmation.
-  // Skipped while superseded(): the cached reading predates our last write, it would undo the optimistic state.
+  // Skipped while a write is being verified or superseded(): the cached reading may predate our last write, it
+  // would undo the optimistic state.
   for (auto &b : this->numbers_) {
     uint16_t raw;
-    if (this->slave_.superseded(b.reg) || !this->fresh_value_(b.reg, raw))
+    if (this->writes_.busy(b.reg) || this->slave_.superseded(b.reg) || !this->fresh_value_(b.reg, raw))
       continue;
     const float value = (b.is_signed ? (float) (int16_t) raw : (float) raw) * b.scale;
     if (value < b.min || value > b.max) {
@@ -290,7 +322,8 @@ void ThermiaComponent::update() {
   }
   for (auto &b : this->selects_) {
     uint16_t raw;
-    if (!this->slave_.superseded(b.reg) && this->fresh_value_(b.reg, raw) && b.select->has_index(raw))
+    if (!this->writes_.busy(b.reg) && !this->slave_.superseded(b.reg) && this->fresh_value_(b.reg, raw) &&
+        b.select->has_index(raw))
       b.select->publish_state((size_t) raw);
     // else: the pump reported a value outside our known options (e.g. one of the undocumented modes 5-16) -
     // leave the select showing its last known-good state rather than erroring or guessing a label for it.

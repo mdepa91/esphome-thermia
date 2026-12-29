@@ -17,6 +17,7 @@
 
 #include "thermia_bus_gate.h"
 #include "thermia_slave.h"
+#include "write_verifier.h"
 
 namespace esphome {
 namespace thermia {
@@ -70,9 +71,9 @@ class ThermiaComponent : public PollingComponent {
     this->selects_.push_back({reg, sel});
     this->note_register_(reg);
   }
-  // Forwarded from ThermiaNumber::control() / ThermiaSelect::control() - see thermia_slave.h queue_write() for
-  // what "delivered" does and does not guarantee.
-  bool queue_write(uint8_t reg, uint16_t raw_value) { return this->slave_.queue_write(reg, raw_value); }
+  // Forwarded from ThermiaNumber::control() / ThermiaSelect::control(). The write is sent, checked against the
+  // pump's next reading and repeated if ignored - see write_verifier.h.
+  bool queue_write(uint8_t reg, uint16_t raw_value) { return this->writes_.write(this->slave_, reg, raw_value); }
 
   void setup() override;
   void loop() override;
@@ -128,6 +129,7 @@ class ThermiaComponent : public PollingComponent {
   void dump_trace_();
   void watch_pins_(uint32_t now);
   void update_link_(uint32_t now);
+  void process_writes_(uint32_t now);
   void update_bus_gate_(uint32_t now);
   bool counts_starts_() const { return this->starts_today_ != nullptr || this->starts_month_ != nullptr; }
   void update_starts_();
@@ -151,6 +153,7 @@ class ThermiaComponent : public PollingComponent {
   bool bus_attached_{false};
 
   ThermiaSlave slave_;
+  WriteVerifier writes_;
   std::vector<SensorBinding> sensors_;
   std::vector<BinaryBinding> binary_sensors_;
   std::vector<NumberBinding> numbers_;

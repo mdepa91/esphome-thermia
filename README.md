@@ -11,7 +11,7 @@ Read **and write** Thermia / Danfoss ground-source heat pump parameters from Hom
 - Generic `registers:` (read) and `set_registers:` (write) for anything else in the register map.
 - Optional **smart grid / EVU** control: a `select` that drives the pump's SG1/SG2 inputs (terminals 307/308 and
   309/310) through PhotoMOS relays – EVU block, reduction, comfort, boost. See [Smart grid / EVU](#smart-grid--evu).
-- Software I2C **slave** on ESP8266 and ESP32, running entirely in IRAM, with host-side unit tests (203 checks).
+- Software I2C **slave** on ESP8266 and ESP32, running entirely in IRAM, with host-side unit tests (320 checks).
 - Pairs with [esphome-thermia-room](https://github.com/mdepa91/esphome-thermia-room), which emulates the room sensor (terminals 303/304) so the
   pump regulates on a real room temperature and a setpoint from Home Assistant. Both run on one ESP32.
 - Visualised by [thermia-heatpump-card](https://github.com/mdepa91/ha-thermia-heatpump-card), a Lovelace card that draws the pump with live
@@ -200,6 +200,12 @@ itself on the next read. Until the pump reports the register again after a write
 set rather than falling back to the reading from before the write. The pump may answer some registers (e.g. r32)
 only every few minutes. Such a register is marked with `~` in the `regs:` debug dump.
 
+The pump sometimes receives a write and does nothing with it. The component therefore checks every write against the
+next reading taken at least 5 s later, and repeats it up to 3 times while the pump still reports the **old** value. The
+outcome is logged (`the pump applied …`, `ignored …`, `rejected …`). If the pump reports a third value – it clamped
+yours, or somebody changed the setting on its display – nothing is repeated. If the register is not reported within
+10 minutes, the check is dropped. Writes to r59 and r5A (resets) are commands and are never repeated.
+
 Not everything is writable: writing r01 (indoor temperature) to emulate a room sensor is **ignored** by the pump.
 The physical "Room sensor" port is not a plain resistive input either (it carries ~27 V DC and a digital protocol).
 To give the pump a real room temperature and setpoint, use [esphome-thermia-room](https://github.com/mdepa91/esphome-thermia-room): it emulates the
@@ -346,6 +352,7 @@ need raw pin access. The bus gate is kept on ESP32 as well – harmless on dual-
 |---|---|
 | `thermia_slave.h`, `thermia_slave.cpp` | I2C slave engine (ISR bit-bang), protocol, sniffer, SDA probe – no ESPHome dependencies besides `IRAM_ATTR` |
 | `thermia_hw.h` | Per-platform GPIO/timer access (ESP8266, ESP32); replaced by a simulator in host tests |
+| `write_verifier.h` | Queues writes, checks that the pump applied them and repeats ignored ones |
 | `thermia_bus_gate.h` | Decides when the bus may be touched (network-stability gate) |
 | `thermia.h`, `thermia.cpp` | ESPHome component: entities, publishing, logging, diagnostics |
 | `thermia_number.h`, `thermia_select.h` | Writable `number` / `select` entities |
